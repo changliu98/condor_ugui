@@ -89,6 +89,23 @@ def fit(s, width):
     return s[: width - 1] + "…"
 
 
+def clip(s, width):
+    """Truncate a string that may contain ANSI codes to `width` visible chars."""
+    if vis_len(s) <= width:
+        return s
+    out, n, i = [], 0, 0
+    while i < len(s) and n < max(0, width - 1):
+        m = _ANSI_RE.match(s, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        out.append(s[i])
+        n += 1
+        i += 1
+    return "".join(out) + ("…" if width > 0 else "") + (C["reset"] if USE_COLOR else "")
+
+
 def bar(frac, width):
     frac = max(0.0, min(1.0, frac))
     fill = min(width, max(0, int(round(frac * width))))
@@ -218,6 +235,8 @@ def fmt_when(ts):
 def fmt_mem(mb):
     if not mb:
         return "-"
+    if mb >= 1024 * 1024:
+        return "%.1fT" % (mb / 1048576.0)
     if mb >= 1024:
         return "%.0fG" % (mb / 1024.0)
     return "%dM" % mb
@@ -315,7 +334,8 @@ def collect_queue_and_users():
     q:     {running, idle, held, total}  summed over every schedd
     """
     out, err = run(["condor_status", "-af:t",
-                    "RemoteOwner", "Cpus", "GPUs", "State"], timeout=60)
+                    "RemoteOwner", "Cpus", "GPUs", "State", "Memory", "Machine",
+                    "CUDADeviceName"], timeout=60)
     if err:
         return {}, {}, err
     users = {}
@@ -327,11 +347,22 @@ def collect_queue_and_users():
         if owner in ("undefined", "", None):
             continue
         owner = owner.split("@", 1)[0]          # strip the UID domain
-        u = users.setdefault(owner, {"jobs": 0, "cpu": 0, "gpu": 0})
+        u = users.setdefault(owner, {"jobs": 0, "cpu": 0, "gpu": 0, "mem": 0,
+                                     "models": {}, "nodes": set()})
         u["jobs"] += 1                            # one claimed slot ≈ one running job
         u["cpu"] += _num(parts[1])
+        if len(parts) > 4:
+            u["mem"] += _num(parts[4])
+        if len(parts) > 5:
+            u["nodes"].add(parts[5])
         if parts[2] not in ("undefined", "", None):
-            u["gpu"] += _num(parts[2])
+            g = _num(parts[2])
+            u["gpu"] += g
+            if g:
+                model = short_gpu(parts[6] if len(parts) > 6 else "")
+                u["models"][model] = u["models"].get(model, 0) + g
+    for u in users.values():
+        u["nodes"] = len(u["nodes"])
 
     # pool-wide queue totals: sum each schedd's own job counters (fast, complete)
     q = {"running": 0, "idle": 0, "held": 0, "total": 0}
@@ -398,6 +429,18 @@ def short_gpu(name):
     if not name or name == "undefined":
         return "-"
     return re.sub(r"^(NVIDIA|Tesla)\s+", "", name).strip()
+
+
+def tiny_gpu(name):
+    """Very compact GPU label for dense per-user lists.
+
+    'Quadro RTX 6000' -> 'RTX6000', 'A100 80GB PCIe' -> 'A100',
+    'GeForce GTX 1080 Ti' -> 'GTX1080Ti'."""
+    s = re.sub(r"^(NVIDIA|Tesla|Quadro|GeForce)\s+", "", short_gpu(name))
+    s = re.sub(r"^(NVIDIA|Tesla|Quadro|GeForce)\s+", "", s)
+    s = re.sub(r"\s+\d+\s*GB\b.*$", "", s)
+    s = re.sub(r"^(RTX|GTX)\s+", r"\1", s)
+    return s.replace(" Ti", "Ti") or "-"
 
 
 # x86 CPUID (family, model) -> compact microarchitecture label. Condor does not
@@ -557,7 +600,8 @@ def collect_idle_jobs():
 
     meta = {"total": total, "enumerated": enumerated, "shown": len(kept),
             "unreachable": unreachable, "overflow": overflow,
-            "users": len(by_owner)}
+            "users": len(by_owner),
+            "idle_by_owner": {o: len(jl) for o, jl in by_owner.items()}}
     return kept, meta, None
 
 
@@ -949,27 +993,147 @@ def panel_freegpu(st, user, width):
     return body
 
 
+# --- per-user usage (TOP USERS) -------------------------------------------
+
+_EIGHTHS = " ▏▎▍▌▋▊▉"
+GPU_COLOR, CPU_COLOR = "bmagenta", "bcyan"
+
+
+def hbar(frac, width, color):
+    """Smooth leaderboard bar: 1/8-cell resolution, dim dotted track."""
+    frac = max(0.0, min(1.0, frac))
+    eighths = int(round(frac * width * 8))
+    if frac > 0 and eighths == 0:
+        eighths = 1                       # never hide a non-zero user
+    full, rem = divmod(eighths, 8)
+    s = "█" * full + (_EIGHTHS[rem] if rem else "")
+    return paint(s, color) + paint("·" * (width - len(s)), "dim")
+
+
+def _pct(v, total):
+    if not total or not v:
+        return "  0%"
+    p = 100.0 * v / total
+    return " <1%" if p < 1 else "%3d%%" % int(round(p))
+
+
+def _model_mix(models, tiny=True):
+    """{'Quadro RTX 6000': 63, 'L40S': 11} -> 'RTX6000 63 · L40S 11'."""
+    items = sorted(models.items(), key=lambda kv: (-kv[1], kv[0]))
+    return " · ".join("%s %d" % (tiny_gpu(m) if tiny else m, n) for m, n in items)
+
+
+def _model_tag(models):
+    """Dominant GPU model plus how many others: 'RTX6000+2'."""
+    if not models:
+        return ""
+    items = sorted(models.items(), key=lambda kv: (-kv[1], kv[0]))
+    tag = tiny_gpu(items[0][0])
+    return tag + ("+%d" % (len(items) - 1) if len(items) > 1 else "")
+
+
+def _ranked(users, key):
+    """Users with key > 0, biggest first (ties broken by the other resource)."""
+    other = "cpu" if key == "gpu" else "gpu"
+    return sorted(((o, u) for o, u in users.items() if u.get(key)),
+                  key=lambda kv: (-kv[1][key], -kv[1][other], kv[0]))
+
+
+def _leaderboard(label, unit, ranked, key, colw, color, user, top, extra):
+    """One compact leaderboard column (each line exactly `colw` visible chars).
+
+    Rows: rank · user · bar (scaled to the leader) · amount · share of what's
+    in use · a short extra tag. Shows the top N, then you (if you're further
+    down), then the remainder rolled into one 'others' row."""
+    total = sum(u[key] for _, u in ranked)
+    head = (paint(label, "bold", color) + "  " +
+            paint("%d in use · %d user%s" % (
+                total, len(ranked), "" if len(ranked) == 1 else "s"), "dim"))
+    lines = [head]
+    if not ranked:
+        lines.append(paint("  nobody", "dim"))
+        return lines
+    namew, valw, tagw = 10, 6, 10
+    bw = max(6, min(32, colw - (1 + 2 + 1 + namew + 1 + 1 + valw + 1 + 4 + 1 + tagw)))
+    vmax = ranked[0][1][key] or 1
+
+    def row(rank, owner, u):
+        mine = owner == user
+        name = fit(owner, namew)
+        return ((paint("▸", "bold", "bcyan") if mine else " ")
+                + paint("%2d" % rank, "dim") + " "
+                + (paint(name, "bold", "bcyan") if mine else name) + " "
+                + hbar(u[key] / vmax, bw, color) + " "
+                + paint("%*d" % (valw, u[key]), "bold") + " "
+                + paint(_pct(u[key], total), "dim") + " "
+                + paint(fit(extra(u), tagw), "dim"))
+
+    shown = ranked[:top]
+    for i, (o, u) in enumerate(shown, 1):
+        lines.append(row(i, o, u))
+    rest = ranked[top:]
+    for i, (o, u) in enumerate(rest, top + 1):
+        if o == user:                     # always show where *you* stand
+            lines.append(row(i, o, u))
+            rest = [r for r in rest if r[0] != user]
+            break
+    if rest:
+        rv = sum(u[key] for _, u in rest)
+        lines.append("    " + paint(fit("+%d more" % len(rest), namew), "dim") + " "
+                     + " " * bw + " " + paint("%*d" % (valw, rv), "dim") + " "
+                     + paint(_pct(rv, total), "dim"))
+    return lines
+
+
+def _side_by_side(left, right, inner):
+    """Two columns separated by a dim rule; falls back to stacking if narrow."""
+    lw = (inner - 3) // 2
+    n = max(len(left), len(right))
+    left = left + [""] * (n - len(left))
+    right = right + [""] * (n - len(right))
+    sep = paint(" │ ", "dim")
+    return [l + " " * max(0, lw - vis_len(l)) + sep + r for l, r in zip(left, right)]
+
+
+TOP_N = 6  # users per leaderboard in the overview
+
+
 def panel_users(st, user, width):
     if st["users"] is PENDING:
         return _loading_body()
     if st["uerr"]:
         return [paint("error: " + st["uerr"], "red")]
-    users = st["users"]
-    runners = {k: v for k, v in users.items() if v["jobs"]}
-    if not runners:
+    users = {k: v for k, v in st["users"].items() if v["jobs"]}
+    if not users:
         return [paint("No running jobs.", "dim")]
-    ranked = sorted(runners.items(), key=lambda kv: (-kv[1]["gpu"], -kv[1]["cpu"]))
-    body = [paint(fit(" %-14s %6s %8s %6s" % ("USER", "JOBS", "CPU", "GPU"),
-                      width - 4), "dim")]
-    for owner, u in ranked[:8]:
-        txt = " %-14s %6d %8d %6d" % (owner, u["jobs"], u["cpu"], u["gpu"])
-        if owner == user:
-            body.append(paint(fit(txt + "   ◂ you", width - 4), "bold", "bcyan"))
-        else:
-            body.append(fit(txt, width - 4))
-    if len(ranked) > 8:
-        body.append(paint("  … %d more (Enter to see all)" % (len(ranked) - 8), "dim"))
+    inner = width - 4
+    gpu_r, cpu_r = _ranked(users, "gpu"), _ranked(users, "cpu")
+    jobs_tag = lambda u: "%d job%s" % (u["jobs"], "" if u["jobs"] == 1 else "s")
+    gpu_tag = lambda u: _model_tag(u.get("models") or {})
+    if inner >= 92:                       # wide: GPU | CPU side by side
+        colw = (inner - 3) // 2
+        left = _leaderboard("GPUs", "GPUs", gpu_r, "gpu", colw, GPU_COLOR,
+                            user, TOP_N, gpu_tag)
+        right = _leaderboard("CPU cores", "cores", cpu_r, "cpu", inner - 3 - colw,
+                             CPU_COLOR, user, TOP_N, jobs_tag)
+        body = _side_by_side(left, right, inner)
+    else:                                 # narrow: stack them
+        body = (_leaderboard("GPUs", "GPUs", gpu_r, "gpu", inner, GPU_COLOR,
+                             user, TOP_N - 2, gpu_tag) + [""] +
+                _leaderboard("CPU cores", "cores", cpu_r, "cpu", inner, CPU_COLOR,
+                             user, TOP_N - 2, jobs_tag))
+    body.append(paint(fit("  bars scale to the leader · % = share of what's in use"
+                          " · ↵ per-model breakdown & all users", inner), "dim"))
     return body
+
+
+def panel_users_title(st):
+    users = st["users"]
+    if users is PENDING or not users:
+        return "TOP USERS"
+    run_u = [u for u in users.values() if u["jobs"]]
+    return "TOP USERS   %d running · %d CPU · %d GPU" % (
+        len(run_u), sum(u["cpu"] for u in run_u), sum(u["gpu"] for u in run_u))
 
 
 def _need_str(j):
@@ -1212,37 +1376,145 @@ def detail_freegpu(st, user, width):
     return out
 
 
+def _wrap_items(items, width, first, rest):
+    """Join items with ' · ', wrapping to `width`; prefixes are plain strings."""
+    lines, cur = [], first
+    for i, it in enumerate(items):
+        piece = ("" if cur in (first, rest) else " · ") + it
+        if cur not in (first, rest) and len(cur) + len(piece) > width:
+            lines.append(cur)
+            cur = rest + it
+        else:
+            cur += piece
+    if cur not in (first, rest):
+        lines.append(cur)
+    return lines
+
+
 def detail_users(st, user, width):
     if st["users"] is PENDING:
         return _loading_body()
     if st["uerr"]:
         return [paint("error: " + st["uerr"], "red")]
-    users = st["users"]
+    users = {k: v for k, v in st["users"].items() if v["jobs"]}
     if not users:
         return [paint("No running jobs.", "dim")]
-    ranked = sorted(users.items(), key=lambda kv: (-kv[1]["gpu"], -kv[1]["cpu"],
-                                                    -kv[1]["jobs"]))
+    meta = st.get("idle_meta")
+    idle_by = None if meta is PENDING or not meta else meta.get("idle_by_owner")
+
+    def idle_of(o):
+        if idle_by is None:
+            return "…"
+        n = idle_by.get(o, 0)
+        return str(n) if n else "-"
+
     tcpu = sum(v["cpu"] for v in users.values())
     tgpu = sum(v["gpu"] for v in users.values())
     tjob = sum(v["jobs"] for v in users.values())
-    out = [
-        paint(" %d users running · %d running jobs · %d CPU · %d GPU in use" % (
-            len(users), tjob, tcpu, tgpu), "bold"),
-        "",
-        paint(" %4s  %-18s %10s %8s %6s" % (
-            "#", "USER", "RUN JOBS", "CPU", "GPU"), "bold", "dim"),
-    ]
-    for i, (owner, u) in enumerate(ranked, 1):
-        txt = " %4d  %-18s %10d %8d %6d" % (
-            i, owner, u["jobs"], u["cpu"], u["gpu"])
-        if owner == user:
-            out.append(paint(fit(txt + "   ◂ you", width), "bold", "bcyan"))
-        else:
-            out.append(fit(txt, width))
+    tmem = sum(v.get("mem", 0) for v in users.values())
+    gpu_r, cpu_r = _ranked(users, "gpu"), _ranked(users, "cpu")
+    bw = max(10, min(28, width - 90))
+
+    out = [paint(" %d users running %d jobs on %s CPU cores · %s GPUs · %s memory" % (
+        len(users), tjob, tcpu, tgpu, fmt_mem(tmem)), "bold")]
+    if idle_by is not None:
+        waiting = sum(1 for o, n in idle_by.items() if n)
+        out.append(paint(" %d users have %d idle jobs on readable schedds"
+                         " (CE schedds count-only)." % (waiting, sum(idle_by.values())),
+                         "dim"))
+    out.append(paint(" Bars scale to the top user; % is the share of that resource"
+                     " currently in use.  Scroll: ↑/↓ · PgUp/PgDn · g/G", "dim"))
     out.append("")
-    out.append(paint(" %4s  %-18s %10d %8d %6d" % (
-        "", "TOTAL", tjob, tcpu, tgpu), "bold", "dim"))
-    return out
+
+    # ---- GPU users ----------------------------------------------------
+    out.append(paint(" ◆ GPU USERS", "bold", GPU_COLOR) + paint(
+        "   %d users hold %d GPUs" % (len(gpu_r), tgpu), "dim"))
+    if gpu_r:
+        out.append(paint(" %4s  %-14s %5s  %-*s %4s %7s %6s %5s %7s %5s  %s" % (
+            "#", "USER", "GPUs", bw, "SHARE", "", "CPUs", "JOBS", "NODES", "MEM",
+            "IDLE", "GPU MODELS"), "bold", "dim"))
+        gmax = gpu_r[0][1]["gpu"] or 1
+        for i, (o, u) in enumerate(gpu_r, 1):
+            mine = o == user
+            head = "%s%4d  %-14s %5d  " % ("▸" if mine else " ", i, fit(o, 14), u["gpu"])
+            tail = " %4s %7d %6d %5d %7s %5s  " % (
+                _pct(u["gpu"], tgpu), u["cpu"], u["jobs"], u.get("nodes", 0),
+                fmt_mem(u.get("mem", 0)), idle_of(o))
+            mix = _model_mix(u.get("models") or {})
+            avail = max(0, width - len(head) - bw - len(tail) - (7 if mine else 0))
+            line = (paint(head, "bold", "bcyan") if mine else head) + \
+                hbar(u["gpu"] / gmax, bw, GPU_COLOR) + tail + paint(fit(mix, avail).rstrip(), "dim")
+            out.append(line + (paint("  ◂ you", "bold", "bcyan") if mine else ""))
+    else:
+        out.append(paint("   nobody is using GPUs", "dim"))
+    out.append("")
+
+    # ---- GPUs grouped by model: who holds each card type ----------------
+    by_model = {}
+    for o, u in users.items():
+        for m, n in (u.get("models") or {}).items():
+            by_model.setdefault(m, {})[o] = n
+    if by_model:
+        totals = {}
+        if st["gpu_nodes"] is not PENDING and not st["gerr"]:
+            for g in group_gpu_nodes(st["gpu_nodes"]):
+                totals[g["model"]] = g["total_g"]
+        out.append(paint(" ◆ GPUs BY MODEL", "bold", GPU_COLOR) +
+                   paint("   who holds each card type", "dim"))
+        order = sorted(by_model.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+        mw = max(len(m) for m in by_model) + 1
+        for m, holders in order:
+            used = sum(holders.values())
+            tot = totals.get(m)
+            frac = (used / tot) if tot else 1.0
+            label = "   %-*s %3d/%-3s " % (mw, m, used, tot if tot else "?")
+            items = ["%s %d" % (o, n) for o, n in
+                     sorted(holders.items(), key=lambda kv: (-kv[1], kv[0]))]
+            prefix = label + " " * 12 + " "
+            wrapped = _wrap_items(items, width, prefix, " " * len(prefix))
+            for k, ln in enumerate(wrapped):
+                txt = ln[len(prefix):]
+                if user in holders:
+                    txt = re.sub(r"(^| · )(%s \d+)" % re.escape(user),
+                                 lambda mm: mm.group(1) + paint(mm.group(2), "bold", "bcyan"),
+                                 txt)
+                if k == 0:
+                    out.append(paint(label, "bold") + bar(frac, 12) + " " + txt)
+                else:
+                    out.append(" " * len(prefix) + txt)
+        out.append("")
+
+    # ---- everyone, by CPU cores ------------------------------------------
+    out.append(paint(" ◆ ALL USERS BY CPU", "bold", CPU_COLOR) + paint(
+        "   %d users hold %d cores" % (len(cpu_r), tcpu), "dim"))
+    out.append(paint(" %4s  %-14s %6s  %-*s %4s %7s %5s %7s %4s %6s" % (
+        "#", "USER", "CORES", bw, "SHARE", "", "JOBS", "NODES", "MEM", "GPUs",
+        "IDLE"), "bold", "dim"))
+    cmax = cpu_r[0][1]["cpu"] if cpu_r else 1
+    for i, (o, u) in enumerate(cpu_r, 1):
+        mine = o == user
+        head = "%s%4d  %-14s %6d  " % ("▸" if mine else " ", i, fit(o, 14), u["cpu"])
+        tail = " %4s %7d %5d %7s %4s %6s" % (
+            _pct(u["cpu"], tcpu), u["jobs"], u.get("nodes", 0),
+            fmt_mem(u.get("mem", 0)), u["gpu"] or "-", idle_of(o))
+        line = (paint(head, "bold", "bcyan") if mine else head) + \
+            hbar(u["cpu"] / (cmax or 1), bw, CPU_COLOR) + \
+            (paint(tail, "bold", "bcyan") if mine else tail)
+        out.append(line + (paint("  ◂ you", "bold", "bcyan") if mine else ""))
+    out.append(paint(" %4s  %-14s %6d  %-*s %4s %7d %5s %7s %4d" % (
+        "", "TOTAL", tcpu, bw, "", "", tjob, "", fmt_mem(tmem), tgpu), "bold", "dim"))
+
+    # ---- waiting with nothing running ------------------------------------
+    if idle_by:
+        waiting = sorted(((o, n) for o, n in idle_by.items() if n and o not in users),
+                         key=lambda kv: (-kv[1], kv[0]))
+        if waiting:
+            out.append("")
+            out.append(paint(" ◆ WAITING, NOTHING RUNNING", "bold", "byellow") +
+                       paint("   idle jobs per user", "dim"))
+            out += [paint(ln, "dim") for ln in _wrap_items(
+                ["%s %d" % (o, n) for o, n in waiting], width, "   ", "   ")]
+    return [clip(ln, width) for ln in out]
 
 
 def detail_queued(st, user, width):
@@ -1314,7 +1586,7 @@ PANELS = [
 ]
 PANEL_TITLES = {
     "jobs": "MY JOBS", "priority": "MY PRIORITY", "cluster": "CLUSTER LOAD",
-    "freegpu": "FREE GPU NODES", "users": "TOP USERS (RUNNING)",
+    "freegpu": "FREE GPU NODES", "users": "USERS — CPU & GPU IN USE",
     "queued": "QUEUED JOBS — MATCH ESTIMATE",
 }
 
@@ -1340,6 +1612,8 @@ def render_overview(st, user, host, width, focus=-1, height=None, loading=False)
             ttl = panel_jobs_title(st)
         elif key == "queued":
             ttl = panel_queued_title(st)
+        elif key == "users":
+            ttl = panel_users_title(st)
         else:
             ttl = title
         block = panel(ttl, body_fn(st, user, width), width,

@@ -8,7 +8,7 @@ An **interactive** terminal dashboard for HTCondor users. One screen answers:
 - **My priority** — your effective priority and rank among active users (lower = served first)
 - **Cluster load** — CPU cores and GPUs in use vs. total, with load bars, plus a live countdown to the next negotiation cycle
 - **Free GPUs** — free vs. total GPUs grouped by GPU model; expand for the per-node breakdown
-- **Top users** — who is using how many CPUs/GPUs right now (you are highlighted)
+- **Top users** — side-by-side GPU and CPU leaderboards: who holds how many GPUs/cores right now, their share, and each user's main GPU model (you are always shown)
 - **Queued jobs** — every idle job, its requirements, and an estimate of how likely it is to match
 
 Pure standard-library Python 3 — no `pip install`, no Python bindings, works over SSH.
@@ -60,7 +60,7 @@ terminals too. Each block expands to more than the overview shows:
 - **My priority** → the full ranked table of active users (you highlighted)
 - **Cluster load** → CPU/GPU/slot breakdown, GPU-node counts (fully/partially free), queue stats, negotiator timing
 - **Free GPU nodes** → every GPU node grouped by model (free first, busy dimmed), incl. per-GPU VRAM, CPU model, free CPU & memory — scroll with ↑/↓ · PgUp/PgDn · g/G
-- **Top users** → every user in the queue with running CPU/GPU and idle counts, plus totals
+- **Top users** → GPU users (CPUs, jobs, nodes, memory, idle jobs, GPU-model mix), GPUs grouped by model (who holds each card type), every user ranked by CPU cores, and users waiting with nothing running
 - **Queued jobs** → every idle job with its CPU/GPU/VRAM/host requirements and a match verdict
 
 `--once` is handy for cron/logging, e.g. `condor_dash.py --once --no-color >> load.log`.
@@ -68,7 +68,8 @@ terminals too. Each block expands to more than the overview shows:
 ## Notes
 
 - "Free GPUs" is read from the unclaimed GPU count on each node's partitionable
-  slot; per-user CPU/GPU usage sums `RequestCpus`/`RequestGpus` over *running* jobs.
+  slot; per-user CPU/GPU/memory usage sums the claimed slots each user holds on the
+  execute nodes (`condor_status`), so it covers every schedd in the pool.
 - **Match likelihood** for queued jobs is an estimate: it compares each job's parsed
   `Requirements` (CPU/GPU count, GPU model, VRAM, host) against the pool's currently
   free slots and total capacity. It does *not* model user priority, preemption, disk,
